@@ -44,6 +44,7 @@ import operator
 import os
 import selectors
 import sys
+import time
 from array import array
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Sequence
@@ -69,6 +70,18 @@ class Case:
     relevant: frozenset[str]
     irrelevant: frozenset[str]
     evidence: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Call:
+    """One paid model call a search needed, whether it was made or answered from a cache."""
+
+    model: str
+    input_tokens: int
+    output_tokens: int
+    seconds: float  # how long it took when it was made
+    cached: bool = False
+    estimated: bool = False  # the API gave no token count
 
 
 @dataclass
@@ -207,13 +220,17 @@ async def _cached_rerank(
     question: str,
     texts: list[str],
     call: Callable[[str, list[str]], Awaitable[Any]],
+    calls: list[Call] | None = None,
 ) -> Any:
     """`call(question, texts)` once per (reranker, question, texts), kept in evals/snapshots.
 
     Rerankers cost per call and give the same answer for the same input, so a rerun, or a
     sweep of gate thresholds over the same chunks, pays once. `name` holds the model version.
+
+    With `calls`, what the answer cost is appended to it. An answer cached without its usage
+    is asked again.
     """
-    from app.integrations.voyage.rerank import Reranked
+    from app.integrations.rerank import Reranked
 
     global _rerank_cache
     path = SNAPSHOTS / "rerank_cache.jsonl"
@@ -222,16 +239,38 @@ async def _cached_rerank(
         if path.exists():
             for line in path.read_text(encoding="utf-8").splitlines():
                 row = json.loads(line)
-                _rerank_cache[row["key"]] = [(i, s) for i, s in row["ranked"]]
+                _rerank_cache[row["key"]] = row
     digest = hashlib.sha256("\x00".join([name, question, *texts]).encode()).hexdigest()[
         :24
     ]
-    if digest not in _rerank_cache:
+    row = _rerank_cache.get(digest)
+    cached = row is not None and (calls is None or "input_tokens" in row)
+    if not cached:
+        started = time.perf_counter()
         result = await call(question, texts)
-        _rerank_cache[digest] = list(result.ranked)
+        row = {
+            "key": digest,
+            "ranked": result.ranked,
+            "input_tokens": result.tokens - result.output_tokens,
+            "output_tokens": result.output_tokens,
+            "seconds": round(time.perf_counter() - started, 3),
+        }
+        _rerank_cache[digest] = row
         with path.open("a", encoding="utf-8") as out:
-            out.write(json.dumps({"key": digest, "ranked": result.ranked}) + "\n")
-    return Reranked(_rerank_cache[digest], 0)
+            out.write(json.dumps(row) + "\n")
+    assert row is not None
+    if calls is not None:
+        calls.append(
+            Call(
+                # The name is "<backend>:<model>".
+                name.partition(":")[2],
+                row["input_tokens"],
+                row["output_tokens"],
+                row["seconds"],
+                cached,
+            )
+        )
+    return Reranked([(i, s) for i, s in row["ranked"]], 0)
 
 
 class DenseIndex:
@@ -248,6 +287,11 @@ class DenseIndex:
     Vectors are cached in evals/snapshots (git-ignored), keyed by a hash of the exact texts
     embedded, so a rerun only embeds the questions and a change to the chunker re-embeds.
     """
+
+    # Voyage rerank model to use; None: RERANK_MODEL, else the configured default.
+    rerank_model: str | None = None
+    # When a list, the paid calls of each search are appended to it.
+    calls: list[Call] | None = None
 
     def __init__(self, date_from: date, date_to: date, mode: str = "summary") -> None:
         self.date_from, self.date_to, self.mode = date_from, date_to, mode
@@ -341,19 +385,19 @@ class DenseIndex:
 
     async def _vectors(self, name: str, texts: list[str]) -> list[array[float]]:
         """Unit vectors of `texts`, from the snapshot of this exact list when there is one."""
-        from app.core.settings import get_settings
-        from app.integrations.voyage.embeddings import embed
+        from app.integrations.embeddings.online import embed
+        from app.integrations.providers import get_provider
 
-        settings = get_settings()
+        provider = get_provider("embedding")
         digest = hashlib.sha256("\x00".join(texts).encode()).hexdigest()[:16]
         data = (
             SNAPSHOTS
             / (
-                f"{name}_{settings.embedding_model}_{settings.embedding_dimensions}_"
+                f"{name}_{provider.model}_{provider.dimensions}_"
                 f"{self.date_from}_{self.date_to}_{digest}"
             )
         ).with_suffix(".f32")
-        dims = settings.embedding_dimensions
+        dims = provider.dimensions
         if data.exists():
             flat = array("f")
             flat.frombytes(data.read_bytes())
@@ -365,6 +409,23 @@ class DenseIndex:
             flat = array("f", (x for v in result.vectors for x in v))
             data.write_bytes(flat.tobytes())
         return [_unit(flat[i * dims : (i + 1) * dims]) for i in range(len(texts))]
+
+    async def _by_vector(
+        self, case: Case, in_range: Callable[[int], bool]
+    ) -> dict[int, float]:
+        """Similarity of the chunks of the case's period to its question."""
+        from app.integrations.embeddings.online import embed
+
+        if case.question not in self._similar:
+            query = _unit(
+                array("f", (await embed([case.question], "query")).vectors[0])
+            )
+            self._similar[case.question] = {
+                item: sum(map(operator.mul, query, vector))
+                for item, vector in enumerate(self.vectors)
+                if in_range(item)
+            }
+        return self._similar[case.question]
 
     async def search(
         self,
@@ -380,7 +441,6 @@ class DenseIndex:
         whole list (`jev-list`). `gate`: when above 0, Jev is asked of every chunk in the
         ranked results whether it answers the question; chunks scoring below `gate` are dropped,
         and so are articles left with none. It only removes, never adds."""
-        from app.integrations.voyage.embeddings import embed
         from app.rag.retrieval.bm25 import Bm25Index, reciprocal_rank_fusion
         from app.tools.sql.search_news import vn_day_start_utc
 
@@ -393,16 +453,7 @@ class DenseIndex:
         by_vector: dict[int, float] = {}
         by_keyword: dict[int, float] = {}
         if method in ("dense", "hybrid"):
-            if case.question not in self._similar:
-                query = _unit(
-                    array("f", (await embed([case.question], "query")).vectors[0])
-                )
-                self._similar[case.question] = {
-                    item: sum(map(operator.mul, query, vector))
-                    for item, vector in enumerate(self.vectors)
-                    if in_range(item)
-                }
-            by_vector = self._similar[case.question]
+            by_vector = await self._by_vector(case, in_range)
         if method in ("bm25", "hybrid"):
             if self.bm25 is None:
                 self.bm25 = Bm25Index(self.texts)
@@ -420,20 +471,24 @@ class DenseIndex:
         if rerank_pool:
             # The `rerank_pool` chunks closest to the question go to the reranker, which reads
             # question and chunk together and replaces the vector similarity as the score.
+            from app.integrations import rerank as voyage
             from app.integrations.jev import client as jev
-            from app.integrations.voyage import rerank as voyage
+            from app.integrations.providers import get_provider
 
             # RERANK_MODEL picks another Voyage reranker (say a cheaper one); the cache name
             # carries the model, so results of different models never mix.
-            voyage_model = os.environ.get("RERANK_MODEL", voyage.MODEL)
+            voyage_model = self.rerank_model or os.environ.get(
+                "RERANK_MODEL", get_provider("rerank").model
+            )
+            jev_model = jev.MODEL
 
             async def voyage_rerank(query: str, texts: Sequence[str]) -> Any:
                 return await voyage.rerank(query, texts, model=voyage_model)
 
             rerankers = {
                 "voyage": (f"voyage:{voyage_model}", voyage_rerank),
-                "jev-point": (f"jev-point:{jev.MODEL}", jev.rerank_pointwise),
-                "jev-list": (f"jev-list:{jev.MODEL}", jev.rerank_listwise),
+                "jev-point": (f"jev-point:{jev_model}", jev.rerank_pointwise),
+                "jev-list": (f"jev-list:{jev_model}", jev.rerank_listwise),
             }
             pool = heapq.nlargest(
                 rerank_pool,
@@ -441,7 +496,11 @@ class DenseIndex:
             )
             name, call = rerankers[reranker]
             result = await _cached_rerank(
-                name, case.question, [self.texts[i] for _, i in pool], call
+                name,
+                case.question,
+                [self.texts[i] for _, i in pool],
+                call,
+                self.calls,
             )
             scored = defaultdict(list)
             for index, relevance in result.ranked:
@@ -464,7 +523,11 @@ class DenseIndex:
 
             chunks = [chunk for _, found in picked for chunk in found]
             verdicts = await _cached_rerank(
-                f"jev-point:{jev.MODEL}", case.question, chunks, jev.rerank_pointwise
+                f"jev-point:{jev.MODEL}",
+                case.question,
+                chunks,
+                jev.rerank_pointwise,
+                self.calls,
             )
             relevance = dict(verdicts.ranked)
             kept: list[tuple[int, list[str]]] = []
@@ -566,6 +629,8 @@ RETRIEVERS: dict[str, Retriever] = {
     "gate30": _dense_retriever("chunks", 2, 80, "dense", "voyage", 0.3),
     "gate50": _dense_retriever("chunks", 2, 80, "dense", "voyage", 0.5),
     "gate70": _dense_retriever("chunks", 2, 80, "dense", "voyage", 0.7),
+    "hybrid-jev80": _dense_retriever("chunks", 2, 80, "hybrid", "jev-point"),
+    "hybrid-gate10": _dense_retriever("chunks", 2, 80, "hybrid", "voyage", 0.1),
     "structure": _dense_retriever("structure"),
     "structure-rerank80": _dense_retriever("structure", 2, 80),
     "semantic": _dense_retriever("semantic"),
